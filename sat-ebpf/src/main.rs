@@ -26,6 +26,7 @@ static STACK_TRACES: aya_ebpf::maps::StackTrace =
     aya_ebpf::maps::StackTrace::with_max_entries(1024, 0);
 
 fn try_sat(ctx: ProbeContext) -> Result<u32, u32> {
+    let tgid = ctx.tgid();
     let cookie = unsafe { bpf_get_attach_cookie(ctx.as_ptr()) };
 
     let stack_id = match unsafe { STACK_TRACES.get_stackid(&ctx, BPF_F_USER_STACK.into()) } {
@@ -42,6 +43,7 @@ fn try_sat(ctx: ProbeContext) -> Result<u32, u32> {
             let alignment: usize = ctx.arg(1).unwrap();
             let event = Event {
                 cookie: cookie as u8,
+                tgid,
                 stack_id,
                 size: size as u32,
                 alignment: alignment as u16,
@@ -57,6 +59,7 @@ fn try_sat(ctx: ProbeContext) -> Result<u32, u32> {
             let alignment: usize = ctx.arg(2).unwrap();
             let event = Event {
                 cookie: cookie as u8,
+                tgid,
                 stack_id,
                 size: size as u32,
                 alignment: alignment as u16,
@@ -76,6 +79,7 @@ fn try_sat(ctx: ProbeContext) -> Result<u32, u32> {
             let new_size: usize = ctx.arg(3).unwrap();
             let event = Event {
                 cookie: cookie as u8,
+                tgid,
                 stack_id,
                 size: old_size as u32,
                 alignment: alignment as u16,

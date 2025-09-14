@@ -1,11 +1,13 @@
 use std::{path::PathBuf, sync::Arc};
 
+use anyhow::Context;
 use aya::{programs::UProbe, util::online_cpus};
 use bytes::BytesMut;
 use clap::Parser;
 use log::info;
 #[rustfmt::skip]
 use log::{debug, warn};
+use procfs::process::MMapPath;
 use sat_common::{Event, cookies};
 use tokio::signal;
 
@@ -75,6 +77,7 @@ async fn main() -> anyhow::Result<()> {
     for cpu_id in online_cpus().map_err(|(_, error)| error)? {
         let mut seq_id = 0;
         let event_buf = events.open(cpu_id, None)?;
+        let path = path.clone();
 
         pub const EVENT_PER_OUT_BUFFER: usize = 1024;
         let stack_traces = stack_traces.clone();
@@ -88,6 +91,14 @@ async fn main() -> anyhow::Result<()> {
                 .collect();
             let mut event_buf =
                 tokio::io::unix::AsyncFd::with_interest(event_buf, tokio::io::Interest::READABLE)?;
+
+            let file = std::fs::read(&path)
+                .with_context(|| format!("cannot open `{}` for reading", path.display()))?;
+            let file =
+                Arc::new(symbolic_debuginfo::Object::parse(&file).with_context(|| {
+                    format!("cannot parse `{}` as an object file", path.display())
+                })?);
+            let symbols = file.symbol_map();
 
             loop {
                 let mut events = event_buf.readable_mut().await.unwrap();
@@ -115,8 +126,46 @@ async fn main() -> anyhow::Result<()> {
                     let event = unsafe { std::ptr::read_unaligned(event) };
                     info!("{}", event_to_string(&event, cpu_id, seq_id));
                     let stack = stack_traces.get(&(event.stack_id as u32), 0).unwrap();
+                    let tgid = event.tgid;
+                    let Ok(process) = procfs::process::Process::new(tgid as i32) else {
+                        continue;
+                    };
+                    let Ok(maps) = process.maps() else {
+                        continue;
+                    };
+                    // FIXME: rather incomplete way of getting a meaningful address from the loaded binary.
+                    // Instead, we should walk all Path mappings once, try to open each as an object,
+                    // and get the base_address of each object.
+                    // then we should detect in which object the ip resides, and lookup into that object.
+                    // A performant way of doing this would probably maintain a cache of PID->loaded objects
+                    // and a cache of objects->symbol map, but the former might require an additional probe
+                    // to know to invalidate a PID entry when a process dies.
+                    //
+                    // The current way is sufficient to demo the allocation tracker, as `__rust_*` will typically
+                    // live in the static binary.
+                    let Some(map) = maps.iter().find(|map| {
+                        if let MMapPath::Path(loaded_path) = &map.pathname {
+                            loaded_path == &path
+                        } else {
+                            false
+                        }
+                    }) else {
+                        continue;
+                    };
+                    let base_address = map.address.0;
                     for frame in stack.frames() {
-                        info!("ip={}", frame.ip)
+                        let relative_ip = frame.ip - base_address;
+                        if let Some(symbol) = symbols.lookup(relative_ip) {
+                            let offset = relative_ip - symbol.address;
+                            info!(
+                                "ip={:#x}+{:#x} {}",
+                                symbol.address,
+                                offset,
+                                symbolic_demangle::demangle(symbol.name().unwrap())
+                            )
+                        } else {
+                            info!("ip={:#x}", relative_ip)
+                        }
                     }
                     seq_id += 1;
                 }
@@ -180,26 +229,27 @@ fn event_to_string(event: &Event, cpu_id: u32, seq_id: u32) -> String {
     match event.cookie as u64 {
         cookies::ALLOC => {
             format!(
-                "[cpu={}, seq={}]alloc(size={:#x}, align={}) on stack={}",
-                cpu_id, seq_id, event.size, event.alignment, event.stack_id
+                "[cpu={}, seq={}]alloc(size={:#x}, align={}) on stack={} in process={}",
+                cpu_id, seq_id, event.size, event.alignment, event.stack_id, event.tgid
             )
         }
         cookies::DEALLOC => {
             format!(
-                "[cpu={}, seq={}]dealloc(ptr={:#x}, size={:#x}, align={}) on stack={}",
-                cpu_id, seq_id, event.ptr, event.size, event.alignment, event.stack_id
+                "[cpu={}, seq={}]dealloc(ptr={:#x}, size={:#x}, align={}) on stack={} in process={}",
+                cpu_id, seq_id, event.ptr, event.size, event.alignment, event.stack_id, event.tgid
             )
         }
         cookies::REALLOC => {
             format!(
-                "[cpu={}, seq={}]realloc(ptr={:#x}, old_size={:#x}, align={}, new_size={}) on stack={}",
+                "[cpu={}, seq={}]realloc(ptr={:#x}, old_size={:#x}, align={}, new_size={}) on stack={} in process={}",
                 cpu_id,
                 seq_id,
                 event.ptr,
                 event.size,
                 event.alignment,
                 event.new_size,
-                event.stack_id
+                event.stack_id,
+                event.tgid
             )
         }
         _ => "unknown event".into(),

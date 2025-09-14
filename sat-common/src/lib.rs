@@ -9,6 +9,7 @@ pub mod cookies {
 #[cfg_attr(feature = "user", derive(Clone, Copy))]
 pub struct Event {
     pub cookie: u8,
+    pub tgid: u32,
     pub stack_id: i64,
     pub size: u32,
     pub alignment: u16,
