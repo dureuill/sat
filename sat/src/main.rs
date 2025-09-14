@@ -1,12 +1,10 @@
 use std::path::PathBuf;
 
-use anyhow::Context;
 use aya::programs::UProbe;
 use clap::Parser;
 use log::info;
 #[rustfmt::skip]
 use log::{debug, warn};
-use object::{Object as _, ObjectSymbol};
 use tokio::signal;
 
 #[derive(Debug, Parser)]
@@ -36,77 +34,6 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let Opt { pid, path } = opt;
-
-    let mut alloc_symbols = Vec::new();
-    let mut dealloc_symbols = Vec::new();
-    let mut realloc_symbols = Vec::new();
-
-    let file = std::fs::read(&path)
-        .with_context(|| format!("while reading file a;t `{}`", path.display()))?;
-    let file = object::File::parse(file.as_slice()).with_context(|| {
-        format!(
-            "could not parse file at `{}` as an object file",
-            path.display()
-        )
-    })?;
-
-    let object_map = file.symbol_map();
-
-    let loc = object_map.get(0x7fdc3d343600).unwrap().name();
-    println!("{loc}");
-
-    for symbol in file.symbols() {
-        let Ok(name) = symbol.name() else {
-            continue;
-        };
-
-        if name.contains("alloc") {
-            let Ok((demangled, rest)) = ast_demangle::rust_v0::Symbol::parse_from_str(name) else {
-                let demangled = symbolic_demangle::demangle(name);
-
-                if demangled.contains("__rust") {
-                    println!("could not demangle {demangled} | {name}");
-                }
-                continue;
-            };
-            let Some(krate) = demangled.instantiating_crate.clone() else {
-                continue;
-            };
-
-            if !demangled
-                .display(ast_demangle::rust_v0::DisplayStyle::Long)
-                .to_string()
-                .contains("alloc::realloc")
-            {
-                continue;
-            }
-
-            let path = demangled.path.clone();
-            println!(
-                "{}..{name}",
-                demangled.display(ast_demangle::rust_v0::DisplayStyle::Long)
-            );
-            let demangled = rustc_demangle::demangle(name).to_string();
-            if demangled.contains("alloc::dealloc") {
-                println!("rustc={:#}\n\n", demangled);
-            }
-        }
-
-        let demangled = symbolic_demangle::demangle(name);
-        if demangled == "alloc::alloc::alloc" || demangled == "alloc::alloc::alloc_zeroed" {
-            alloc_symbols.push(name);
-        } else if demangled == "alloc::alloc::dealloc" {
-            dealloc_symbols.push(name);
-        } else if demangled == "alloc::alloc::realloc" {
-            realloc_symbols.push(name);
-        }
-    }
-    info!(
-        "Collected {} alloc symbols, {} dealloc symbols and {} realloc symbols",
-        alloc_symbols.len(),
-        dealloc_symbols.len(),
-        realloc_symbols.len(),
-    );
 
     // This will include your eBPF object file as raw bytes at compile-time and load it at
     // runtime. This approach is recommended for most real-world use cases. If you would
